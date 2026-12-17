@@ -1,29 +1,139 @@
-# This workflow will build a Java project with Maven, and cache/restore any dependencies to improve the workflow execution time
-# For more information see: https://docs.github.com/en/actions/use-cases-and-examples/building-and-testing/building-and-testing-java-with-maven
+name: PetClinic CI/CD
 
-name: Java CI with Maven
-
-on:
-  push:
-    branches: [ main ]
+"on":
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Image in GHCR veröffentlichen (nur auf main)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  LOCAL_IMAGE: petclinic-ci:${{ github.sha }}
 
 jobs:
   build:
-
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        java: [ '17' ]
-
+    name: Maven und Container-Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      PUBLISH: >-
+        ${{ github.ref == 'refs/heads/main' &&
+            (github.event_name == 'push' ||
+             (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
     steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Set up JDK ${{matrix.java}}
-        uses: actions/setup-java@v6.3.0
+      - name: Quellcode auschecken
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          java-version: ${{matrix.java}}
-          distribution: 'temurin'
+          persist-credentials: false
+
+      - name: Java 17 und Maven-Cache einrichten
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
           cache: maven
-      - name: Build with Maven Wrapper
-        run: ./mvnw -B verify
+
+      # verify umfasst bereits package. Das zweite Ziel verwendet dieselbe JAR.
+      - name: Projekt prüfen und Image mit Spring Boot bauen
+        run: |
+          ./mvnw -B -ntp verify spring-boot:build-image-no-fork \
+            -Dspring-boot.build-image.imageName="$LOCAL_IMAGE"
+
+      - name: PetClinic starten und die Startseite prüfen
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          cid=$(docker run --detach --pull=never --publish 127.0.0.1:8080:8080 "$LOCAL_IMAGE")
+          trap 'docker rm --force "$cid" >/dev/null || true' EXIT
+          for attempt in {1..45}; do
+            [[ "$(docker inspect --format '{{.State.Running}}' "$cid")" == true ]] || break
+            if code=$(curl --silent --max-time 3 --output /dev/null --write-out '%{http_code}' \
+                http://127.0.0.1:8080/) && [[ "$code" == 200 ]]; then
+              echo "Startseite erreichbar (HTTP 200, Versuch $attempt)."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::PetClinic hat beim Starttest kein HTTP 200 geliefert."
+          docker logs --tail 100 "$cid"
+          exit 1
+
+      # Nur das bereits getestete Image geht an den separaten Job mit Schreibrecht.
+      - name: Getestetes Image exportieren
+        if: env.PUBLISH == 'true'
+        run: docker save --output "$RUNNER_TEMP/petclinic.tar" "$LOCAL_IMAGE"
+
+      - name: Image für die Veröffentlichung übergeben
+        id: upload
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: petclinic-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/petclinic.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  publish:
+    name: In GHCR veröffentlichen
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.artifact_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: petclinic-ghcr-main
+      cancel-in-progress: false
+    steps:
+      - name: Getestetes Image herunterladen
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/image
+          digest-mismatch: error
+
+      - name: Image laden
+        run: docker load --input "$RUNNER_TEMP/image/petclinic.tar"
+
+      - name: Commit-Tag und gegebenenfalls latest veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKER_CONFIG: ${{ runner.temp }}/ghcr
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          ref="$image:sha-$GITHUB_SHA"
+          mkdir -p "$DOCKER_CONFIG"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null || true' EXIT
+
+          docker tag "$LOCAL_IMAGE" "$ref"
+          docker push "$ref"
+          printf '### PetClinic in GHCR\n\n- `%s`\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
+
+          # Ein später beendeter Build eines älteren Commits darf latest nicht zurücksetzen.
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$head_sha" == "$GITHUB_SHA" ]]; then
+            docker tag "$LOCAL_IMAGE" "$image:latest"
+            docker push "$image:latest"
+            printf -- '- `%s:latest`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '- main ist weitergezogen. latest bleibt unverändert.' >> "$GITHUB_STEP_SUMMARY"
+          fi
